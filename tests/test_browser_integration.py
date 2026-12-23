@@ -10,6 +10,10 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+IMAGE = "stealth-browser:ci"
+# The image owns this directory as its runtime user, so a new named volume
+# mounted here is writable.
+PROFILES = "/home/nonroot/.stealth-browser/browser-contexts"
 API = "http://127.0.0.1:17333"
 PAGE = """<!doctype html>
 <html><head><title>Browser fixture</title></head><body>
@@ -25,7 +29,7 @@ if (document.cookie.includes('visited=1')) {
   document.querySelector('#result').textContent = 'Returning session';
 }
 document.querySelector('#save').addEventListener('click', () => {
-  document.cookie = 'visited=1; Path=/; SameSite=Lax';
+  document.cookie = 'visited=1; Path=/; Max-Age=86400; SameSite=Lax';
   document.querySelector('#result').textContent =
     'Saved: ' + document.querySelector('#name').value;
 });
@@ -69,6 +73,81 @@ def require(condition, description):
         raise AssertionError(description)
 
 
+def wait_until_ready():
+    deadline = time.monotonic() + 40
+    while True:
+        try:
+            health = call("/health", timeout=2)
+            if health["warmup_succeeded"]:
+                break
+            if health["warmup_attempted"] and health["warmup_error"]:
+                raise AssertionError(f"Chrome warmup failed: {health['warmup_error']}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            pass
+        require(time.monotonic() < deadline, "containerized Chrome did not become ready")
+        time.sleep(0.5)
+
+
+def container_logs(cid):
+    logs = subprocess.run(["docker", "logs", cid], capture_output=True, text=True)
+    return logs.stdout + logs.stderr
+
+
+def check_profile_reuse(url):
+    """Reuse one profile volume across killed, stopped and recreated containers."""
+    volume = subprocess.check_output(["docker", "volume", "create"], text=True).strip()
+    cid = None
+
+    def start(hostname):
+        nonlocal cid
+        cid = subprocess.check_output([
+            "docker", "run", "-d", "--network", "host", "--hostname", hostname,
+            "--tmpfs", "/tmp:size=256m,mode=1777", "-v", f"{volume}:{PROFILES}",
+            "-e", "PORT=17333", "-e", "HOST=127.0.0.1",
+            "-e", "XDG_CONFIG_HOME=/tmp/.config", "-e", "XDG_CACHE_HOME=/tmp/.cache",
+            "-e", f"CONTEXTS_DIR={PROFILES}", "-e", "BROWSER_WARMUP_ON_START=1",
+            IMAGE,
+        ], text=True).strip()
+        wait_until_ready()
+
+    def end(*command):
+        nonlocal cid
+        subprocess.run(["docker", *command, cid], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "rm", cid], check=True, stdout=subprocess.DEVNULL)
+        cid = None
+
+    try:
+        start("host-a")
+        require(call("/scrape", {"url": url}).get("success"), "scrape before kill failed")
+        end("kill")
+
+        start("host-b")
+        require("removed stale Chrome locks from 1 profile(s)" in container_logs(cid),
+                "locks of the killed container were not cleaned")
+        saved = call("/scrape", {
+            "url": url, "actions": [{"type": "click", "selector": "#save"}],
+        })
+        require("Saved:" in saved.get("text", ""), "scrape after kill failed")
+        end("stop")
+
+        start("host-c")
+        require("removed stale Chrome locks from 0 profile(s)" in container_logs(cid),
+                "a normal stop left Chrome locks behind")
+        require("Returning session" in call("/scrape", {"url": url}).get("text", ""),
+                "a normal stop lost the profile's cookie")
+        print("PASS: profile volume reused after docker kill and docker stop")
+    except Exception:
+        if cid:
+            print("Chrome container logs:\n", container_logs(cid)[-5000:])
+        raise
+    finally:
+        if cid:
+            subprocess.run(["docker", "rm", "-f", cid], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["docker", "volume", "rm", volume], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
+
+
 def run():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     port = server.server_address[1]
@@ -86,21 +165,10 @@ def run():
             "-e", "HOME=/tmp", "-e", "XDG_CONFIG_HOME=/tmp/.config",
             "-e", "XDG_CACHE_HOME=/tmp/.cache", "-e", "CONTEXTS_DIR=/contexts",
             "-e", "BROWSER_WARMUP_ON_START=1",
-            "stealth-browser:ci",
+            IMAGE,
         ], text=True).strip()
 
-        deadline = time.monotonic() + 40
-        while True:
-            try:
-                health = call("/health", timeout=2)
-                if health["warmup_succeeded"]:
-                    break
-                if health["warmup_attempted"] and health["warmup_error"]:
-                    raise AssertionError(f"Chrome warmup failed: {health['warmup_error']}")
-            except (urllib.error.URLError, TimeoutError, ConnectionError):
-                pass
-            require(time.monotonic() < deadline, "containerized Chrome did not become ready")
-            time.sleep(0.5)
+        wait_until_ready()
 
         url = f"http://127.0.0.1:{port}/test"
         first = call("/scrape", {
@@ -134,6 +202,10 @@ def run():
         require("Returning session" not in after_clear.get("text", ""),
                 "context clear left persistent cookies behind")
         print("PASS: real Chrome navigation, DOM extraction, click/type, persistence and clear")
+
+        subprocess.run(["docker", "rm", "-f", cid], check=True, stdout=subprocess.DEVNULL)
+        cid = None
+        check_profile_reuse(url)
     except Exception:
         if cid:
             logs = subprocess.run(["docker", "logs", cid], capture_output=True, text=True)

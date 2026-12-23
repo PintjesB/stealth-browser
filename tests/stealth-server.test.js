@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -15,6 +16,8 @@ const {
   normalizeScrapeUrl,
   normalizeSelector,
   parseBody,
+  removeStaleProfileLocks,
+  safeErrorMessage,
 } = require('../stealth-server');
 
 test('normalizeDomain canonicalizes hostnames', () => {
@@ -83,4 +86,87 @@ test('normalizeScrapeUrl accepts only HTTP(S)', () => {
   assert.equal(normalizeScrapeUrl('https://example.com/a'), 'https://example.com/a');
   assert.throws(() => normalizeScrapeUrl('file:///etc/passwd'), /http or https/);
   assert.throws(() => normalizeScrapeUrl('not a url'), /invalid url/);
+});
+
+const LOCKS = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stealth-browser-locks-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('removeStaleProfileLocks removes dangling locks and keeps profile data', (t) => {
+  const dir = tempDir(t);
+  for (const domain of ['a.example', 'b.example', 'clean.example']) {
+    fs.mkdirSync(path.join(dir, domain, 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(dir, domain, 'Default', 'Cookies'), 'keep');
+  }
+  for (const domain of ['a.example', 'b.example']) {
+    for (const name of LOCKS) {
+      fs.symlinkSync('oldhost-123', path.join(dir, domain, name));
+    }
+  }
+
+  assert.equal(removeStaleProfileLocks(dir), 2);
+  for (const domain of ['a.example', 'b.example', 'clean.example']) {
+    assert.deepEqual(fs.readdirSync(path.join(dir, domain)), ['Default']);
+    assert.equal(fs.readFileSync(path.join(dir, domain, 'Default', 'Cookies'), 'utf8'), 'keep');
+  }
+  assert.equal(removeStaleProfileLocks(dir), 0);
+});
+
+test('removeStaleProfileLocks never follows links', (t) => {
+  const dir = tempDir(t);
+  const outside = tempDir(t);
+  fs.writeFileSync(path.join(outside, 'SingletonLock'), 'keep');
+  fs.symlinkSync(outside, path.join(dir, 'linked.example'));
+  fs.mkdirSync(path.join(dir, 'a.example'));
+  fs.symlinkSync(path.join(outside, 'SingletonLock'), path.join(dir, 'a.example', 'SingletonLock'));
+
+  assert.equal(removeStaleProfileLocks(dir), 1);
+  assert.equal(fs.readFileSync(path.join(outside, 'SingletonLock'), 'utf8'), 'keep');
+});
+
+test('removeStaleProfileLocks logs a failure and continues with other profiles', (t) => {
+  const dir = tempDir(t);
+  const logged = t.mock.method(console, 'error', () => {});
+  // A directory cannot be unlinked, even by root.
+  fs.mkdirSync(path.join(dir, 'a.example', 'SingletonLock'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'b.example'));
+  fs.symlinkSync('oldhost-123', path.join(dir, 'b.example', 'SingletonLock'));
+
+  assert.equal(removeStaleProfileLocks(dir), 1);
+  assert.equal(logged.mock.callCount(), 1);
+  assert.match(logged.mock.calls[0].arguments[0], /a\.example/);
+});
+
+test('removeStaleProfileLocks accepts a missing or empty directory', (t) => {
+  const dir = tempDir(t);
+  const logged = t.mock.method(console, 'error', () => {});
+  assert.equal(removeStaleProfileLocks(dir), 0);
+  assert.equal(removeStaleProfileLocks(path.join(dir, 'missing')), 0);
+  assert.equal(logged.mock.callCount(), 0);
+});
+
+test('safeErrorMessage drops URL details, selectors and call logs', () => {
+  assert.equal(
+    safeErrorMessage(new Error(
+      'page.goto: net::ERR_ABORTED at https://user:pw@example.com:8443/a\'b?token=secret#x\nCall log:\n  - secret',
+    )),
+    'page.goto: net::ERR_ABORTED at https://example.com:8443',
+  );
+  assert.equal(
+    safeErrorMessage(new Error('page.fill: Unexpected token while parsing css selector "secret["')),
+    'page.fill: Unexpected token while parsing css selector [redacted]',
+  );
+});
+
+test('safeErrorMessage keeps the Chrome output of launch failures', () => {
+  assert.equal(
+    safeErrorMessage(new Error(
+      'browserType.launchPersistentContext: closed\nBrowser logs:\n\n<launching> /chrome --flag\n[err] profile in use',
+    )),
+    'browserType.launchPersistentContext: closed | Browser logs: | <launching> | [err] profile in use',
+  );
 });

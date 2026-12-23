@@ -71,6 +71,11 @@ npm audit --package-lock-only --omit=dev --audit-level=high
 
 - `POST /scrape` accepts `url`, optional `actions`, optional `timeout`, and optional `full_html`.
 - `POST /context/clear` accepts `domain`.
+- Use one server per `CONTEXTS_DIR`. On startup the server removes Chrome's `SingletonLock`,
+  `SingletonCookie` and `SingletonSocket` from every profile in it, so that profiles left by a
+  killed container can be opened again. Cookies and other profile data are kept. Sharing the
+  directory between running servers can corrupt profiles.
+- Requests that fail with a 5xx status are logged to stderr with the endpoint, domain and error.
 - Prefer digest-pinned image references in downstream deployments.
 - The local git hooks run a fast secret scan on `pre-commit` and the local gate on `pre-push`.
 
