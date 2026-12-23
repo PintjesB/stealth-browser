@@ -41,6 +41,10 @@ jobs:
           set -euo pipefail
           status="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
             --paginate --jq '.jobs[] | select(.name == env.PUBLISH_JOB) | .conclusion' | head -n 1)"
+          if [[ -z "$status" ]]; then
+            echo "::error::Image publish job not found in the CI run: $PUBLISH_JOB (was it renamed?)"
+            exit 1
+          fi
           current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$DEFAULT_BRANCH" --jq '.object.sha')"
           if [[ "$status" != success || "$current" != "$HEAD_SHA" ]]; then
             echo "Skip: publish job status=$status; current default branch=$current; triggering SHA=$HEAD_SHA"
