@@ -1,0 +1,64 @@
+name: Failure alerts
+
+# One open issue per failing main-branch workflow. The next failure updates it;
+# the next success closes it. Cancelled and skipped runs change nothing.
+# Names must match each workflow's `name:`.
+on:
+  workflow_run:
+    workflows: ["ci", "Tag verified runtime image with SemVer", "renovate-config", "workflow-lint"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: failure-alerts-${{ github.event.workflow_run.name }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: Open or close failure issue
+    if: >-
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["success", "failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Update the failure issue for this workflow
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          issues="repos/$GITHUB_REPOSITORY/issues"
+          export TITLE="[automation] $WORKFLOW is failing on main"
+          # Only consider issues this workflow opened, never a person's.
+          existing="$(gh api --method GET "$issues" -f state=open -f per_page=100 \
+            -f creator='github-actions[bot]' \
+            --jq '[.[] | select(.title == env.TITLE) | .number][0] // empty')"
+
+          if [[ "$CONCLUSION" == success ]]; then
+            if [[ -n "$existing" ]]; then
+              gh api --method POST "$issues/$existing/comments" -f body="Recovered: $RUN_URL" >/dev/null
+              gh api --method PATCH "$issues/$existing" -f state=closed -f state_reason=completed >/dev/null
+            fi
+            exit 0
+          fi
+
+          body="$(printf '%s\n' \
+            "The latest completed run of **$WORKFLOW** on main did not succeed." "" \
+            "- Result: $CONCLUSION" \
+            "- Commit: $HEAD_SHA" \
+            "- Run: $RUN_URL" "" \
+            "This issue closes automatically after the next successful run.")"
+          if [[ -n "$existing" ]]; then
+            gh api --method PATCH "$issues/$existing" -f body="$body" >/dev/null
+          else
+            gh api --method POST "$issues" -f title="$TITLE" -f body="$body" >/dev/null
+          fi
