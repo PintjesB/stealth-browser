@@ -27,6 +27,8 @@ const CONTEXT_SWEEP_INTERVAL_MS = Number.isFinite(Number(process.env.CONTEXT_SWE
   ? Math.max(10_000, Math.round(Number(process.env.CONTEXT_SWEEP_INTERVAL_MS)))
   : 60_000;
 
+const PROFILE_LOCK_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
+
 const contextPool = new Map();
 const startupState = {
   warmupAttempted: false,
@@ -58,6 +60,44 @@ function domainOf(url) {
   }
 }
 
+// Chrome leaves these behind when it is killed. SingletonLock names the old
+// container's hostname, so a recreated container cannot open the profile.
+// Only safe before this process launches Chrome, with one server per directory.
+function removeStaleProfileLocks(contextsDir = CONTEXTS_DIR) {
+  let entries;
+  try {
+    entries = fs.readdirSync(contextsDir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      console.error(`could not check profiles for stale locks: ${error.message}`);
+    }
+    return 0;
+  }
+
+  let cleaned = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    let removed = false;
+    for (const name of PROFILE_LOCK_FILES) {
+      try {
+        // These are usually dangling symlinks; unlink removes the link itself.
+        fs.unlinkSync(path.join(contextsDir, entry.name, name));
+        removed = true;
+      } catch (error) {
+        if (error.code !== 'ENOENT') {
+          console.error(`could not remove stale lock: ${error.message}`);
+        }
+      }
+    }
+    if (removed) {
+      cleaned += 1;
+    }
+  }
+  return cleaned;
+}
+
 async function launchContext(domain) {
   const dir = path.join(CONTEXTS_DIR, domain);
   fs.mkdirSync(dir, { recursive: true });
@@ -69,6 +109,10 @@ async function launchContext(domain) {
     locale: BROWSER_LOCALE,
     timezoneId: BROWSER_TIMEZONE,
     args: ENABLE_NO_SANDBOX ? ['--no-sandbox'] : [],
+    // shutdown() closes the contexts. Patchright's own handlers would close them
+    // a second time, which it treats as a force kill that leaves locks behind.
+    handleSIGTERM: false,
+    handleSIGINT: false,
   });
 }
 
@@ -490,6 +534,26 @@ async function runStartupWarmup() {
   }
 }
 
+// Error text can quote URLs, selectors, typed values and page content.
+function safeErrorMessage(error) {
+  let message = String(error?.message || error).replace(/\x1b\[[0-9;]*m/g, '')
+    .split('\nCall log:', 1)[0];
+  if (message.startsWith('browserType.launch')) {
+    // Launch errors hold Chrome's own output, which explains the failure.
+    message = message.replace(/<launching>.*/g, '<launching>').replace(/\s*\n\s*/g, ' | ');
+  } else {
+    message = message.split('\n', 1)[0].replace(/\b(selector|locator)\b.*/i, '$1 [redacted]');
+  }
+  return message
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)(?:[^\s/?#@]*@)?([^\s/?#"'@]*)\S*/gi, '$1$2')
+    .slice(0, 2000);
+}
+
+function logRequestFailure(endpoint, body, error) {
+  const domain = domainOf(endpoint === '/scrape' ? body.url : `http://${body.domain}`);
+  console.error(`request failed: endpoint=${endpoint} domain=${domain} error=${safeErrorMessage(error)}`);
+}
+
 const server = http.createServer(async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
 
@@ -537,7 +601,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200);
     res.end(JSON.stringify(result));
   } catch (error) {
-    res.writeHead(error.statusCode || 500);
+    const statusCode = error.statusCode || 500;
+    if (statusCode >= 500) {
+      logRequestFailure(req.url, body, error);
+    }
+    res.writeHead(statusCode);
     res.end(JSON.stringify({ success: false, error: error.message }));
   }
 });
@@ -556,6 +624,8 @@ async function shutdown(exitCode = 0) {
 }
 
 async function start() {
+  console.log(`removed stale Chrome locks from ${removeStaleProfileLocks()} profile(s)`);
+
   if (WARMUP_ON_START) {
     await runStartupWarmup();
   }
@@ -587,4 +657,6 @@ module.exports = {
   normalizeScrapeUrl,
   normalizeSelector,
   parseBody,
+  removeStaleProfileLocks,
+  safeErrorMessage,
 };
