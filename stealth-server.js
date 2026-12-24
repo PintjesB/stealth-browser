@@ -27,9 +27,17 @@ const CONTEXT_SWEEP_INTERVAL_MS = Number.isFinite(Number(process.env.CONTEXT_SWE
   ? Math.max(10_000, Math.round(Number(process.env.CONTEXT_SWEEP_INTERVAL_MS)))
   : 60_000;
 
+const LAUNCH_TIMEOUT_MS = 60_000;
+const CLOSE_TIMEOUT_MS = 5000;
+// Extra time a scrape gets on top of its own timeouts before Chrome counts as frozen.
+const SCRAPE_GRACE_MS = 15_000;
+const MAX_FAILING_DOMAINS = 100;
 const PROFILE_LOCK_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
 
 const contextPool = new Map();
+const closingDomains = new Map();
+const failingDomains = new Map();
+let shuttingDown = false;
 const startupState = {
   warmupAttempted: false,
   warmupSucceeded: false,
@@ -105,6 +113,7 @@ async function launchContext(domain) {
   return chromium.launchPersistentContext(dir, {
     channel: BROWSER_CHANNEL,
     headless: true,
+    timeout: LAUNCH_TIMEOUT_MS,
     viewport: null,
     locale: BROWSER_LOCALE,
     timezoneId: BROWSER_TIMEZONE,
@@ -117,6 +126,14 @@ async function launchContext(domain) {
 }
 
 async function getContextEntry(domain) {
+  // Two browsers cannot share a profile, so let the old one finish closing.
+  while (closingDomains.has(domain)) {
+    await closingDomains.get(domain);
+  }
+  if (shuttingDown) {
+    throw requestError('server is shutting down', 503);
+  }
+
   let entry = contextPool.get(domain);
   if (!entry) {
     entry = {
@@ -163,8 +180,51 @@ async function getContextEntry(domain) {
   return entry;
 }
 
-async function closeContextEntry(domain, { removeDir = false } = {}) {
+// Resolves to false if the promise is still pending after ms.
+async function settlesWithin(promise, ms) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([promise.then(() => true, () => true), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The profile lock is a symlink to <hostname>-<pid> of the Chrome that owns it.
+function lockOwnerPid(dir) {
+  try {
+    const target = fs.readlinkSync(path.join(dir, 'SingletonLock'));
+    const prefix = `${os.hostname()}-`;
+    const pid = target.startsWith(prefix) ? Number(target.slice(prefix.length)) : NaN;
+    return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+async function closeBrowser(domain, context) {
+  const closed = context.close();
+  if (await settlesWithin(closed, CLOSE_TIMEOUT_MS)) {
+    return;
+  }
+  const pid = lockOwnerPid(path.join(CONTEXTS_DIR, domain));
+  console.error(`Chrome did not close in time, killing it: domain=${domain} pid=${pid}`);
+  if (pid) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {}
+  }
+  await settlesWithin(closed, CLOSE_TIMEOUT_MS);
+}
+
+async function closeEntryNow(domain, { removeDir, onlyEntry }) {
   const entry = contextPool.get(domain);
+  if (onlyEntry && entry !== onlyEntry) {
+    return;
+  }
   if (entry) {
     entry.closing = true;
     contextPool.delete(domain);
@@ -174,33 +234,35 @@ async function closeContextEntry(domain, { removeDir = false } = {}) {
       } catch {}
     }
     if (entry.context) {
-      try {
-        await entry.context.close();
-      } catch {}
+      await closeBrowser(domain, entry.context);
     }
   }
 
   if (removeDir) {
-    const dir = path.join(CONTEXTS_DIR, domain);
-    if (fs.existsSync(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+    fs.rmSync(path.join(CONTEXTS_DIR, domain), { recursive: true, force: true, maxRetries: 5 });
   }
 }
 
+function closeContextEntry(domain, { removeDir = false, onlyEntry = null } = {}) {
+  const previous = closingDomains.get(domain) || Promise.resolve();
+  const result = previous.then(() => closeEntryNow(domain, { removeDir, onlyEntry }));
+  const done = result.catch(() => {}).then(() => {
+    if (closingDomains.get(domain) === done) {
+      closingDomains.delete(domain);
+    }
+  });
+  closingDomains.set(domain, done);
+  return result;
+}
+
 async function sweepIdleContexts() {
-  const now = Date.now();
-  const staleDomains = [];
-  for (const [domain, entry] of contextPool.entries()) {
+  for (const [domain, entry] of Array.from(contextPool.entries())) {
     if (!entry.context || entry.launchPromise || entry.closing || entry.busyCount > 0) {
       continue;
     }
-    if (now - entry.lastUsedAt >= CONTEXT_IDLE_TTL_MS) {
-      staleDomains.push(domain);
+    if (Date.now() - entry.lastUsedAt >= CONTEXT_IDLE_TTL_MS) {
+      await closeContextEntry(domain, { onlyEntry: entry });
     }
-  }
-  for (const domain of staleDomains) {
-    await closeContextEntry(domain);
   }
 }
 
@@ -339,14 +401,53 @@ function normalizeScrapeUrl(rawUrl) {
   return parsed.toString();
 }
 
-async function handleScrape(body) {
-  const url = normalizeScrapeUrl(body.url);
-  const actions = normalizeActions(body.actions || []);
-  const timeout = clampTimeout(body.timeout);
-  const fullHtml = body.full_html === true;
+function scrapeDeadlineMs(timeout, actions) {
+  const actionMs = actions.reduce((total, action) => {
+    // page.fill has no explicit timeout, so Playwright's 30 second default applies.
+    const budget = action.type === 'type' ? 30_000 : action.ms || action.timeout || 0;
+    return total + budget;
+  }, 0);
+  return timeout + actionMs + SCRAPE_GRACE_MS;
+}
 
-  const domain = domainOf(url);
-  const entry = await getContextEntry(domain);
+function isBrowserGone(error) {
+  return /has been closed|target closed|page crashed/i.test(String(error?.message || ''));
+}
+
+async function handleScrape(body) {
+  const request = {
+    url: normalizeScrapeUrl(body.url),
+    actions: normalizeActions(body.actions || []),
+    timeout: clampTimeout(body.timeout),
+    fullHtml: body.full_html === true,
+    interacted: false,
+  };
+  const domain = domainOf(request.url);
+
+  for (let attempt = 1; ; attempt += 1) {
+    const entry = await getContextEntry(domain);
+    const scrape = scrapeOnce(entry, request);
+    if (!await settlesWithin(scrape, scrapeDeadlineMs(request.timeout, request.actions))) {
+      scrape.catch(() => {});
+      // A frozen browser would hang every later request for this domain.
+      await closeContextEntry(domain, { onlyEntry: entry });
+      throw requestError('browser stopped responding and was restarted', 504);
+    }
+    try {
+      return await scrape;
+    } catch (error) {
+      // Never repeat clicks or typing: they may already have had an effect.
+      if (attempt > 1 || request.interacted || shuttingDown || !isBrowserGone(error)) {
+        throw error;
+      }
+      console.error(`browser closed during a scrape, retrying once: domain=${domain}`);
+      await closeContextEntry(domain, { onlyEntry: entry });
+    }
+  }
+}
+
+async function scrapeOnce(entry, request) {
+  const { url, actions, timeout, fullHtml } = request;
   const context = entry.context;
   entry.busyCount += 1;
   entry.lastUsedAt = Date.now();
@@ -357,6 +458,9 @@ async function handleScrape(body) {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
 
     for (const action of actions) {
+      if (action.type === 'click' || action.type === 'type') {
+        request.interacted = true;
+      }
       switch (action.type) {
         case 'wait':
           await page.waitForTimeout(action.ms || 1000);
@@ -549,9 +653,23 @@ function safeErrorMessage(error) {
     .slice(0, 2000);
 }
 
-function logRequestFailure(endpoint, body, error) {
+function recordRequestFailure(endpoint, body, error) {
   const domain = domainOf(endpoint === '/scrape' ? body.url : `http://${body.domain}`);
-  console.error(`request failed: endpoint=${endpoint} domain=${domain} error=${safeErrorMessage(error)}`);
+  const message = safeErrorMessage(error);
+  console.error(`request failed: endpoint=${endpoint} domain=${domain} error=${message}`);
+  if (endpoint !== '/scrape') {
+    return;
+  }
+  const failures = (failingDomains.get(domain)?.consecutive_failures || 0) + 1;
+  failingDomains.delete(domain);
+  failingDomains.set(domain, {
+    consecutive_failures: failures,
+    last_failure_at: new Date().toISOString(),
+    last_error: message.slice(0, 300),
+  });
+  if (failingDomains.size > MAX_FAILING_DOMAINS) {
+    failingDomains.delete(failingDomains.keys().next().value);
+  }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -571,6 +689,7 @@ const server = http.createServer(async (req, res) => {
       warmup_succeeded: startupState.warmupSucceeded,
       warmup_error: startupState.warmupError,
       active_contexts: Array.from(contextPool.keys()),
+      failing_domains: Object.fromEntries(failingDomains),
       persisted_contexts: fs.readdirSync(CONTEXTS_DIR),
     }));
   }
@@ -592,6 +711,7 @@ const server = http.createServer(async (req, res) => {
     let result;
     if (req.url === '/scrape') {
       result = await handleScrape(body);
+      failingDomains.delete(domainOf(body.url));
     } else if (req.url === '/context/clear') {
       result = await handleContextClear(body);
     } else {
@@ -603,7 +723,7 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     const statusCode = error.statusCode || 500;
     if (statusCode >= 500) {
-      logRequestFailure(req.url, body, error);
+      recordRequestFailure(req.url, body, error);
     }
     res.writeHead(statusCode);
     res.end(JSON.stringify({ success: false, error: error.message }));
@@ -614,11 +734,13 @@ server.headersTimeout = MAX_TIMEOUT_MS + 5000;
 server.requestTimeout = MAX_TIMEOUT_MS + 5000;
 
 async function shutdown(exitCode = 0) {
+  shuttingDown = true;
   clearInterval(contextSweeper);
-  const domains = Array.from(contextPool.keys());
-  for (const domain of domains) {
-    await closeContextEntry(domain);
-  }
+  // Close together: Docker allows 10 seconds in total before it kills everything.
+  await Promise.allSettled([
+    ...closingDomains.values(),
+    ...Array.from(contextPool.keys(), (domain) => closeContextEntry(domain)),
+  ]);
   server.close(() => process.exit(exitCode));
   setTimeout(() => process.exit(exitCode), 5000).unref?.();
 }
@@ -659,4 +781,6 @@ module.exports = {
   parseBody,
   removeStaleProfileLocks,
   safeErrorMessage,
+  scrapeDeadlineMs,
+  settlesWithin,
 };
