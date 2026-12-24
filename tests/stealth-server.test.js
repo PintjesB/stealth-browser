@@ -18,6 +18,8 @@ const {
   parseBody,
   removeStaleProfileLocks,
   safeErrorMessage,
+  scrapeDeadlineMs,
+  settlesWithin,
 } = require('../stealth-server');
 
 test('normalizeDomain canonicalizes hostnames', () => {
@@ -169,4 +171,21 @@ test('safeErrorMessage keeps the Chrome output of launch failures', () => {
     )),
     'browserType.launchPersistentContext: closed | Browser logs: | <launching> | [err] profile in use',
   );
+});
+
+test('settlesWithin reports whether a promise settled in time', async () => {
+  assert.equal(await settlesWithin(Promise.resolve(), 1000), true);
+  assert.equal(await settlesWithin(Promise.reject(new Error('x')), 1000), true);
+  assert.equal(await settlesWithin(new Promise(() => {}), 10), false);
+});
+
+test('scrapeDeadlineMs allows for the page load and every action', () => {
+  const base = scrapeDeadlineMs(30000, []);
+  assert.ok(base > 30000);
+  assert.equal(scrapeDeadlineMs(30000, [
+    { type: 'wait', ms: 2000 },
+    { type: 'click', selector: 'a', timeout: 5000 },
+    { type: 'type', selector: 'a', value: 'x' },
+    { type: 'scroll' },
+  ]), base + 37000);
 });

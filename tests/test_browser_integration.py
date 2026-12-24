@@ -93,6 +93,55 @@ def container_logs(cid):
     return logs.stdout + logs.stderr
 
 
+def signal_chrome(cid, name):
+    """Signal the browser that owns the fixture's profile, from inside its container."""
+    script = (
+        "const lock = require('fs').readlinkSync('/contexts/127.0.0.1/SingletonLock');"
+        f"process.kill(Number(lock.split('-').pop()), '{name}');"
+    )
+    subprocess.run(["docker", "exec", cid, "/nodejs/bin/node", "-e", script], check=True)
+
+
+def check_browser_recovery(cid, url):
+    """A crashing, closing or frozen browser must not leave its domain broken."""
+    results = []
+
+    def scrape_in_background(body):
+        thread = threading.Thread(target=lambda: results.append(call("/scrape", body)))
+        thread.start()
+        return thread
+
+    require(call("/scrape", {"url": url}).get("success"), "scrape before crash failed")
+    pending = scrape_in_background({"url": url, "actions": [{"type": "wait", "ms": 4000}]})
+    time.sleep(1.5)
+    signal_chrome(cid, "SIGKILL")
+    pending.join()
+    require(results and results[0].get("success"), "scrape was not retried after a crash")
+
+    for _ in range(5):
+        results.clear()
+        clearing = threading.Thread(target=lambda: results.append(
+            call("/context/clear", {"domain": "127.0.0.1"})))
+        clearing.start()
+        time.sleep(0.02)
+        require(call("/scrape", {"url": url}).get("success"), "scrape during close failed")
+        clearing.join()
+        require(results and results[0].get("success"), "context clear during scrape failed")
+
+    signal_chrome(cid, "SIGSTOP")
+    try:
+        call("/scrape", {"url": url, "timeout": 1000}, timeout=60)
+        raise AssertionError("scrape in a frozen browser succeeded")
+    except urllib.error.HTTPError as error:
+        require(error.code == 504, f"frozen browser returned {error.code}, not 504")
+    failing = call("/health")["failing_domains"]
+    require(failing.get("127.0.0.1", {}).get("consecutive_failures") == 1,
+            "health does not report the failing domain")
+    require(call("/scrape", {"url": url}).get("success"), "frozen browser was not replaced")
+    require(call("/health")["failing_domains"] == {}, "health still reports a recovered domain")
+    print("PASS: recovery from a crashed, closing and frozen browser")
+
+
 def check_profile_reuse(url):
     """Reuse one profile volume across killed, stopped and recreated containers."""
     volume = subprocess.check_output(["docker", "volume", "create"], text=True).strip()
@@ -202,6 +251,7 @@ def run():
         require("Returning session" not in after_clear.get("text", ""),
                 "context clear left persistent cookies behind")
         print("PASS: real Chrome navigation, DOM extraction, click/type, persistence and clear")
+        check_browser_recovery(cid, url)
 
         subprocess.run(["docker", "rm", "-f", cid], check=True, stdout=subprocess.DEVNULL)
         cid = None

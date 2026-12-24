@@ -76,6 +76,10 @@ npm audit --package-lock-only --omit=dev --audit-level=high
   killed container can be opened again. Cookies and other profile data are kept. Sharing the
   directory between running servers can corrupt profiles.
 - Requests that fail with a 5xx status are logged to stderr with the endpoint, domain and error.
+- A scrape whose browser crashes is retried once, unless it already clicked or typed. A browser
+  that stops responding is killed and the request gets a 504, so the next request starts fresh.
+- `GET /health` keeps `status: "ok"` while the server runs. `failing_domains` lists the domains
+  whose latest scrape failed with a 5xx status, with the error, time and number of failures in a row.
 - Prefer digest-pinned image references in downstream deployments.
 - The local git hooks run a fast secret scan on `pre-commit` and the local gate on `pre-push`.
 
