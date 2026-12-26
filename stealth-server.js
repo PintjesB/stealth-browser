@@ -38,6 +38,7 @@ const contextPool = new Map();
 const closingDomains = new Map();
 const failingDomains = new Map();
 let shuttingDown = false;
+let idleSweepRunning = false;
 const startupState = {
   warmupAttempted: false,
   warmupSucceeded: false,
@@ -256,13 +257,31 @@ function closeContextEntry(domain, { removeDir = false, onlyEntry = null } = {})
 }
 
 async function sweepIdleContexts() {
-  for (const [domain, entry] of Array.from(contextPool.entries())) {
-    if (!entry.context || entry.launchPromise || entry.closing || entry.busyCount > 0) {
-      continue;
+  if (shuttingDown || idleSweepRunning) {
+    return;
+  }
+  idleSweepRunning = true;
+  try {
+    const candidates = Array.from(contextPool.entries()).values();
+    async function closeIdleEntries() {
+      for (const [domain, entry] of candidates) {
+        if (shuttingDown) {
+          return;
+        }
+        // A request or explicit close can change the entry while a worker waits.
+        if (contextPool.get(domain) !== entry || closingDomains.has(domain) ||
+            !entry.context || entry.launchPromise || entry.closing || entry.busyCount > 0) {
+          continue;
+        }
+        if (Date.now() - entry.lastUsedAt >= CONTEXT_IDLE_TTL_MS) {
+          await closeContextEntry(domain, { onlyEntry: entry });
+        }
+      }
     }
-    if (Date.now() - entry.lastUsedAt >= CONTEXT_IDLE_TTL_MS) {
-      await closeContextEntry(domain, { onlyEntry: entry });
-    }
+    // Keep at most two idle closes in flight, even if a close fails or another tick fires.
+    await Promise.allSettled([closeIdleEntries(), closeIdleEntries()]);
+  } finally {
+    idleSweepRunning = false;
   }
 }
 
