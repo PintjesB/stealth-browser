@@ -1,0 +1,35 @@
+{
+  "critical_paths": [
+    "AGENTS.md",
+    ".agent/**",
+    ".agents/**",
+    ".codex/**",
+    ".github/workflows/**",
+    "stealth-server.js",
+    "Dockerfile",
+    "package-lock.json"
+  ],
+  "full": [
+    [
+      "node",
+      "--check",
+      "stealth-server.js"
+    ],
+    [
+      "npm",
+      "test"
+    ]
+  ],
+  "notes": "Use the Node version from ci.yml. Run npm ci --no-audit --no-fund during setup. The browser integration and container smoke tests remain separate and need a disposable Chromium context. Avoid printing captured sites, cookies, or any secret values.",
+  "project": "stealth-browser",
+  "quick": [
+    [
+      "python3",
+      "-B",
+      "-c",
+      "import sys\nimport unittest\n\npattern = sys.argv[1]\nsuite = unittest.defaultTestLoader.discover('tests', pattern)\nif not suite.countTestCases():\n    raise SystemExit(f'No tests discovered for {pattern}')\nresult = unittest.TextTestRunner(verbosity=1).run(suite)\nif result.testsRun <= len(result.skipped):\n    raise SystemExit(f'No tests ran for {pattern}')\nraise SystemExit(0 if result.wasSuccessful() else 1)",
+      "test_secret_scanner.py"
+    ]
+  ],
+  "version": 1
+}
