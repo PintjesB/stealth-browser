@@ -549,38 +549,43 @@ async function scrapeOnce(entry, request) {
       });
 
       const seen = new Set();
-      const links = Array.from(document.querySelectorAll('a[href]')).map((anchor) => {
+      const links = [];
+      for (const anchor of document.querySelectorAll('a[href]')) {
         const text = clean(anchor.innerText || anchor.textContent || anchor.getAttribute('aria-label') || anchor.title || '');
-        let href = '';
-        try {
-          href = new URL(anchor.getAttribute('href'), location.href).href;
-        } catch {}
-        return { text, href };
-      }).filter(({ text, href }) => {
-        if (!href || !href.startsWith('http') || !text || text.length < 4) {
-          return false;
+        if (text.length < 4) {
+          continue;
         }
-        let linkHost = '';
+        let linkUrl;
         try {
-          linkHost = new URL(href).hostname.replace(/^www\./, '');
-        } catch {}
+          linkUrl = new URL(anchor.getAttribute('href'), location.href);
+        } catch {
+          continue;
+        }
+        const href = linkUrl.href;
+        if (!href.startsWith('http')) {
+          continue;
+        }
+        const linkHost = linkUrl.hostname.replace(/^www\./, '');
         if (pageHost && linkHost && pageHost !== linkHost) {
-          return false;
+          continue;
         }
         const textLower = text.toLowerCase();
         const hrefLower = href.toLowerCase();
         if (blockedTerms.some((term) => textLower.includes(term) || hrefLower.includes(term))) {
-          return false;
+          continue;
         }
         if (blockedHrefBits.some((bit) => hrefLower.includes(bit))) {
-          return false;
+          continue;
         }
         if (seen.has(href)) {
-          return false;
+          continue;
         }
         seen.add(href);
-        return true;
-      }).slice(0, 80);
+        links.push({ text, href });
+        if (links.length === 80) {
+          break;
+        }
+      }
 
       const categoryText = [
         categoryPaths.length ? `CATEGORY PATHS:\n${categoryPaths.join('\n')}` : '',
