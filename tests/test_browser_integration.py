@@ -35,6 +35,18 @@ document.querySelector('#save').addEventListener('click', () => {
 });
 </script>
 </body></html>"""
+LINK_PAGE = """<!doctype html><title>Link limit fixture</title><main>
+<a href="/items/0">Go</a>
+<a href="/items/0">Privacy</a>
+<a href="/items/0" aria-label=" Item   zero "></a>
+<a href="/items/./0">Alternate label</a>
+<a href="https://example.invalid/items/1">Offsite link</a>
+<a href="mailto:fixture@example.invalid">Mail link</a>
+<a href="http://[">Invalid URL</a>
+<a href="/messages">Inbox link</a>
+""" + "\n".join(f'<a href="items/{index}">Item {index}</a>' for index in range(1, 100)) + """
+<a href="/category/widgets">Widgets</a>
+</main>"""
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -43,6 +55,8 @@ class Fixture(BaseHTTPRequestHandler):
             body = PAGE
         elif self.path == "/next":
             body = "<html><title>Next page</title><main><h1>Navigation succeeded</h1></main></html>"
+        elif self.path == "/links":
+            body = LINK_PAGE
         else:
             self.send_error(404)
             return
@@ -233,6 +247,20 @@ def run():
         require("Saved: Patchright CI" in first.get("text", ""), "typing/clicking failed")
         require(any(link["href"].endswith("/next") for link in first.get("links", [])),
                 "DOM link extraction failed")
+
+        origin = f"http://127.0.0.1:{port}"
+        link_page = call("/scrape", {"url": f"{origin}/links"})
+        expected_links = [{"text": "Item zero", "href": f"{origin}/items/0"}] + [
+            {"text": f"Item {index}", "href": f"{origin}/items/{index}"}
+            for index in range(1, 80)
+        ]
+        require(link_page.get("links") == expected_links, "first 80 qualifying links do not match")
+        require(link_page.get("category_hints") == ["Widgets"], "late category hint was lost")
+        expected_link_text = "\n".join(
+            f"{link['text']} => {link['href']}" for link in expected_links
+        )
+        require(link_page["text"].endswith(f"\n\nLINKS:\n{expected_link_text}"),
+                "formatted links do not match the extracted links")
 
         session = call("/scrape", {"url": url})
         require("Returning session" in session.get("text", ""),
